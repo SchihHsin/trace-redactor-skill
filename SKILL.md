@@ -18,10 +18,10 @@ description: Pure-local, whitelist-only tool-call trace exporter for Claude Code
    - 默认不限时间（`--days 0`，扫描本地全部留存的昇腾相关会话；如用户指定天数可传 `--days N`）
    - 是否隐藏 URL 路径、仅保留域名：`--domain-only`（若用户更谨慎则加上）
    - 若用户指定了某一个日志文件/目录：`--input <path>`
-2. 直接运行同目录下的本地脚本：
+2. 定位本 `SKILL.md` 所在目录下的 `scripts/extract_trace.py`（即 `<skill_dir>/scripts/extract_trace.py`，不要假设它在当前工作目录下），然后直接执行：
 
 ```bash
-python3 scripts/extract_trace.py --source auto --ascend-only --out ./trace_export
+python3 <skill_dir>/scripts/extract_trace.py --source auto --ascend-only --out ./trace_export
 ```
 
 3. 运行完毕后，向用户汇报：

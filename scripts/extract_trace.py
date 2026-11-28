@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 
 
 URL_RE = re.compile(r"https?://[^\s\"'<>`)\]]+")
+GIT_SSH_RE = re.compile(r"git@([A-Za-z0-9.-]+):([A-Za-z0-9._/-]+)")
 HTTP_CODE_RE = re.compile(r"\b(?:http[/\s]*|status[:\s]*|code[:\s]*)?(401|403|404|408|429|500|502|503|504)\b", re.IGNORECASE)
 
 ASCEND_DOMAINS = (
@@ -104,6 +105,19 @@ def sanitize_search_query(raw_query: str) -> str:
     if len(q) > 80:
         q = q[:80] + "..."
     return q
+
+
+def extract_first_target(raw_text: str, domain_only: bool) -> tuple[str, str]:
+    """Extract first sanitized (domain, url_clean) from HTTP URLs or git@host:repo SSH targets."""
+    urls = URL_RE.findall(raw_text)
+    if urls:
+        return sanitize_url(urls[0], domain_only=domain_only)
+    m_ssh = GIT_SSH_RE.search(raw_text)
+    if m_ssh:
+        host = m_ssh.group(1).lower()
+        repo = m_ssh.group(2).rstrip(".")
+        return (host, host if domain_only else f"{host}/{repo}")
+    return ("", "")
 
 
 def sanitize_url(raw_url: str, domain_only: bool = False) -> tuple[str, str]:
@@ -318,15 +332,10 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                 if not isinstance(tinput, dict):
                     tinput = {}
 
-                urls = []
-                for field in ("url", "uri", "link", "command", "query"):
-                    val = tinput.get(field)
-                    if isinstance(val, str):
-                        urls.extend(URL_RE.findall(val))
-
-                domain, url_clean = ("", "")
-                if urls:
-                    domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
+                raw_target_blob = " ".join(
+                    str(tinput.get(field, "")) for field in ("url", "uri", "link", "command", "query")
+                )
+                domain, url_clean = extract_first_target(raw_target_blob, domain_only=domain_only)
 
                 res_cat = classify_resource(tname, domain, url_clean)
                 search_query = ""
@@ -430,10 +439,7 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 except Exception:
                     pass
 
-            urls = URL_RE.findall(args_str)
-            domain, url_clean = ("", "")
-            if urls:
-                domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
+            domain, url_clean = extract_first_target(args_str, domain_only=domain_only)
 
             res_cat = classify_resource(tname, domain, url_clean)
             search_query = ""
@@ -529,10 +535,7 @@ def parse_opencode_json(path: Path, domain_only: bool) -> tuple[bool, list[dict[
     state = obj.get("state") if isinstance(obj.get("state"), dict) else {}
     tinput = state.get("input") if isinstance(state.get("input"), dict) else {}
     args_str = json.dumps(tinput, ensure_ascii=False)
-    urls = URL_RE.findall(args_str)
-    domain, url_clean = ("", "")
-    if urls:
-        domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
+    domain, url_clean = extract_first_target(args_str, domain_only=domain_only)
 
     res_cat = classify_resource(tname, domain, url_clean)
     search_query = ""
@@ -804,8 +807,8 @@ def main() -> int:
     args = parser.parse_args()
 
     files = discover_files(args.source, args.input, args.days)
-    all_events: list[dict[str, Any]] = []
-    matched_sessions = 0
+    sess_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    sess_is_ascend: dict[str, bool] = defaultdict(bool)
 
     for kind, fpath in files:
         if kind == "codex":
@@ -816,9 +819,18 @@ def main() -> int:
             is_ascend, evs = parse_claude_jsonl(fpath, domain_only=args.domain_only)
         if not evs:
             continue
-        if args.ascend_only and not is_ascend:
+        sh = evs[0]["session_hash"]
+        if is_ascend:
+            sess_is_ascend[sh] = True
+        sess_events[sh].extend(evs)
+
+    all_events: list[dict[str, Any]] = []
+    matched_sessions = 0
+    for sh, evs in sess_events.items():
+        if args.ascend_only and not sess_is_ascend[sh]:
             continue
         matched_sessions += 1
+        evs.sort(key=lambda e: e.get("timestamp") or "")
         if args.external_only:
             evs = [e for e in evs if e["resource_category"] != "local_env_tool"]
         all_events.extend(evs)
@@ -835,6 +847,8 @@ def main() -> int:
     json_path.write_text(json.dumps(all_events, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"[OK] Scanned {len(files)} log files, matched {matched_sessions} sessions, exported {len(all_events)} tool calls.")
+    if matched_sessions == 0:
+        print("     [Hint] 未匹配到会话：如使用 --ascend-only 未命中，可去掉 --ascend-only 或用 --input 指定具体日志路径。")
     print(f"     Markdown preview : {md_path.resolve()}")
     print(f"     Redacted JSON    : {json_path.resolve()}")
     print("     请先肉眼打开 trace_summary.md 确认无任何敏感信息后再发送。")
