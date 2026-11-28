@@ -200,6 +200,29 @@ def classify_result_status(is_error: bool, content_text: str, is_web: bool) -> t
     return ("success", "none", n_bytes)
 
 
+def extract_result_urls(content_text: str, domain_only: bool = False, limit: int = 8) -> tuple[list[str], list[str]]:
+    """Extract deduplicated public sanitized URLs & domains from a WebSearch result."""
+    if not content_text:
+        return ([], [])
+    urls: list[str] = []
+    domains: list[str] = []
+    seen_u: set[str] = set()
+    seen_d: set[str] = set()
+    for raw in URL_RE.findall(content_text):
+        dom, clean = sanitize_url(raw, domain_only=domain_only)
+        if not dom or dom == "unknown" or dom in ("localhost", "127.0.0.1"):
+            continue
+        if dom not in seen_d:
+            seen_d.add(dom)
+            domains.append(dom)
+        if clean and clean not in seen_u:
+            seen_u.add(clean)
+            urls.append(clean)
+        if len(urls) >= limit:
+            break
+    return (domains, urls)
+
+
 def flatten_content(content: Any) -> str:
     if content is None:
         return ""
@@ -293,6 +316,8 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                     "target_domain": domain,
                     "target_url_redacted": url_clean,
                     "search_query": search_query,
+                    "result_domains": [],
+                    "result_urls": [],
                     "status": "pending",
                     "error_category": "none",
                     "response_bytes": 0,
@@ -311,6 +336,10 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                     rec["status"] = status
                     rec["error_category"] = err_cat
                     rec["response_bytes"] = n_bytes
+                    if rec["resource_category"] == "web_search" or rec["search_query"]:
+                        rdoms, rurls = extract_result_urls(ctext, domain_only=domain_only)
+                        rec["result_domains"] = rdoms
+                        rec["result_urls"] = rurls
 
     for rec in events:
         if rec["status"] == "pending":
@@ -396,6 +425,8 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 "target_domain": domain,
                 "target_url_redacted": url_clean,
                 "search_query": search_query,
+                "result_domains": [],
+                "result_urls": [],
                 "status": "pending",
                 "error_category": "none",
                 "response_bytes": 0,
@@ -418,6 +449,10 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 rec["status"] = status
                 rec["error_category"] = err_cat
                 rec["response_bytes"] = n_bytes
+                if rec["resource_category"] == "web_search" or rec["search_query"]:
+                    rdoms, rurls = extract_result_urls(out_text, domain_only=domain_only)
+                    rec["result_domains"] = rdoms
+                    rec["result_urls"] = rurls
 
     for rec in events:
         if rec["status"] == "pending":
@@ -427,7 +462,7 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
 
 
 def discover_files(source: str, custom_input: str | None, days: int) -> list[tuple[str, Path]]:
-    cutoff = dt.datetime.now().timestamp() - days * 86400
+    cutoff = (dt.datetime.now().timestamp() - days * 86400) if days > 0 else 0.0
     found: list[tuple[str, Path]] = []
 
     if custom_input:
@@ -466,12 +501,16 @@ def discover_files(source: str, custom_input: str | None, days: int) -> list[tup
 
 
 def compute_retries(events: list[dict[str, Any]]) -> None:
-    """Mark consecutive retries against the same (session, resource_category, target_domain/tool)."""
+    """Mark per-session step index and consecutive retries against the same (session, category, target)."""
     last_key: tuple[str, str, str] | None = None
     streak = 0
+    sess_step: Counter[str] = Counter()
     for idx, ev in enumerate(events, 1):
+        sh = ev["session_hash"]
+        sess_step[sh] += 1
         ev["step_index"] = idx
-        key = (ev["session_hash"], ev["resource_category"], ev["target_domain"] or ev["tool_name"])
+        ev["session_step"] = sess_step[sh]
+        key = (sh, ev["resource_category"], ev["target_domain"] or ev["tool_name"])
         if key == last_key:
             streak += 1
         else:
@@ -539,19 +578,57 @@ def render_markdown(events: list[dict[str, Any]], scanned_files: int, matched_se
     else:
         lines.append("- 未检测到带明确 URL 的外部网页访问记录。")
 
-    # External resource timeline sample (max 40 rows)
+    # Per-session summary table
+    by_sess: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in events:
+        by_sess[ev["session_hash"]].append(ev)
+
+    lines += ["", "## 四、按会话维度汇总（同一会话内的检索与成败概览）", ""]
+    if by_sess:
+        lines += [
+            "| 会话 ID | 客户端 | 日期 | 外部调用 | 昇腾官网 | GitHub/GitCode | 搜索 | 失败/空返 | 最大连试 |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        sess_rows = sorted(
+            by_sess.items(),
+            key=lambda kv: sum(1 for e in kv[1] if e["resource_category"] != "local_env_tool"),
+            reverse=True,
+        )
+        for sh, sevs in sess_rows[:30]:
+            ext = [e for e in sevs if e["resource_category"] != "local_env_tool"]
+            src = sevs[0]["tool_source"]
+            date_str = next((e["timestamp"][:10] for e in sevs if e.get("timestamp")), "—")
+            n_asc = sum(1 for e in ext if e["resource_category"] == "ascend_official")
+            n_git = sum(1 for e in ext if e["resource_category"] == "git_forge")
+            n_ws = sum(1 for e in ext if e["resource_category"] == "web_search")
+            n_fail = sum(1 for e in ext if e["status"] != "success")
+            max_ret = max((e["retry_seq"] for e in ext), default=0)
+            lines.append(
+                f"| `{sh}` | `{src}` | {date_str} | {len(ext)} | {n_asc} | {n_git} | {n_ws} | {n_fail} | {max_ret} |"
+            )
+    else:
+        lines.append("- 无匹配会话。")
+
+    # External resource timeline sample (max 60 rows)
     ext_evs = [e for e in events if e["resource_category"] != "local_env_tool"]
-    lines += ["", "## 四、外部资源交互脱敏明细（供人工核验无敏感信息）", ""]
+    lines += ["", "## 五、外部资源交互脱敏明细（按会话与步序还原，供人工核验）", ""]
     if ext_evs:
         lines += [
-            "| 会话 | 工具 | 载体分类 | 脱敏目标 / 搜索词 | 状态 | 失败类型 | 返回字节 | 连续重试 |",
+            "| 会话 / 步序 | 工具 | 载体分类 | 脱敏目标 / 搜索词（含搜索命中域名） | 状态 | 失败类型 | 返回字节 | 连续重试 |",
             "| :--- | :--- | :--- | :--- | :---: | :--- | :---: | :---: |",
         ]
         for e in ext_evs[:60]:
-            tgt = e["target_url_redacted"] or e["target_domain"] or (f"search: {e['search_query']}" if e.get("search_query") else "—")
+            if e["target_url_redacted"] or e["target_domain"]:
+                tgt = e["target_url_redacted"] or e["target_domain"]
+            elif e.get("search_query"):
+                rdoms = e.get("result_domains") or []
+                hit_str = f" → [{', '.join(rdoms[:4])}]" if rdoms else ""
+                tgt = f"search: {e['search_query']}{hit_str}"
+            else:
+                tgt = "—"
             tgt = tgt.replace("|", "\\|")
             lines.append(
-                f"| `{e['session_hash']}` | `{e['tool_name']}` | {e['resource_category']} | `{tgt}` | {e['status']} | `{e['error_category']}` | {e['response_bytes']} | {e['retry_seq']} |"
+                f"| `{e['session_hash']} #{e.get('session_step', e['step_index'])}` | `{e['tool_name']}` | {e['resource_category']} | `{tgt}` | {e['status']} | `{e['error_category']}` | {e['response_bytes']} | {e['retry_seq']} |"
             )
         if len(ext_evs) > 60:
             lines.append(f"\n> 仅预览前 60 条，完整脱敏明细见同目录 `trace_events_redacted.json`（共 {len(ext_evs)} 条外部交互）。")
@@ -565,7 +642,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Pure-local whitelist Agent trace redactor & analyzer.")
     parser.add_argument("--source", choices=("auto", "claude", "codex", "opencode"), default="auto")
     parser.add_argument("--input", default=None, help="Optional specific .jsonl file or directory")
-    parser.add_argument("--days", type=int, default=30, help="Look back N days (default: 30)")
+    parser.add_argument("--days", type=int, default=0, help="Look back N days (default: 0 = unlimited)")
     parser.add_argument("--ascend-only", action="store_true", help="Keep only sessions mentioning Ascend/CANN/NPU")
     parser.add_argument("--domain-only", action="store_true", help="Strip URL paths, keep domain names only")
     parser.add_argument("--external-only", action="store_true", help="Export only external resource calls (skip local bash/read)")

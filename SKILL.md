@@ -15,13 +15,13 @@ description: Pure-local, whitelist-only tool-call trace exporter for Claude Code
 
 1. 询问或根据用户指令确认参数（默认全部使用最保守的安全设置）：
    - 是否只导出涉及昇腾 / CANN / NPU 的会话：`--ascend-only`（推荐默认开启）
+   - 默认不限时间（`--days 0`，扫描本地全部留存的昇腾相关会话；如用户指定天数可传 `--days N`）
    - 是否隐藏 URL 路径、仅保留域名：`--domain-only`（若用户更谨慎则加上）
-   - 回溯天数：`--days 30`（默认 30 天）
    - 若用户指定了某一个日志文件/目录：`--input <path>`
 2. 直接运行同目录下的本地脚本：
 
 ```bash
-python3 scripts/extract_trace.py --source auto --days 30 --ascend-only --out ./trace_export
+python3 scripts/extract_trace.py --source auto --ascend-only --out ./trace_export
 ```
 
 3. 运行完毕后，向用户汇报：
