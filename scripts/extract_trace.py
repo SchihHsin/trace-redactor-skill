@@ -90,6 +90,21 @@ def short_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()[:8]
 
 
+def sanitize_search_query(raw_query: str) -> str:
+    """Keep technical search query while scrubbing local paths, emails, IPs, and secrets."""
+    if not raw_query:
+        return ""
+    q = " ".join(str(raw_query).split())
+    q = re.sub(r"(/[A-Za-z0-9._-]+){2,}", "<path>", q)
+    q = re.sub(r"[A-Za-z]:\\[^\s]+", "<path>", q)
+    q = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "<email>", q)
+    q = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", q)
+    q = re.sub(r"\b[A-Za-z0-9_-]{28,}\b", "<token>", q)
+    if len(q) > 80:
+        q = q[:80] + "..."
+    return q
+
+
 def sanitize_url(raw_url: str, domain_only: bool = False) -> tuple[str, str]:
     """Return (domain, sanitized_url_without_query_or_auth)."""
     cleaned = raw_url.rstrip(".,;:!?\"'")
@@ -259,6 +274,11 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                     domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
 
                 res_cat = classify_resource(tname, domain, url_clean)
+                search_query = ""
+                if res_cat == "web_search" or any(k in tname.lower() for k in ("search", "query")):
+                    raw_q = tinput.get("query") or tinput.get("q") or tinput.get("search_query") or ""
+                    if isinstance(raw_q, str):
+                        search_query = sanitize_search_query(raw_q)
                 cmd_bin = ""
                 if tname.lower() in ("bash", "shell", "run_command", "terminal"):
                     cmd_bin = extract_safe_cmd_bin(str(tinput.get("command", "")))
@@ -272,6 +292,7 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                     "resource_category": res_cat,
                     "target_domain": domain,
                     "target_url_redacted": url_clean,
+                    "search_query": search_query,
                     "status": "pending",
                     "error_category": "none",
                     "response_bytes": 0,
@@ -347,6 +368,17 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
 
             res_cat = classify_resource(tname, domain, url_clean)
+            search_query = ""
+            if res_cat == "web_search" or any(k in tname.lower() for k in ("search", "query")):
+                raw_q = (
+                    args_dict.get("query")
+                    or args_dict.get("q")
+                    or (payload.get("action") or {}).get("query")
+                    or payload.get("query")
+                    or ""
+                )
+                if isinstance(raw_q, str):
+                    search_query = sanitize_search_query(raw_q)
             cmd_bin = ""
             if any(k in tname.lower() for k in ("shell", "bash", "exec", "command")):
                 cmd_val = args_dict.get("command") or args_dict.get("cmd") or ""
@@ -363,6 +395,7 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 "resource_category": res_cat,
                 "target_domain": domain,
                 "target_url_redacted": url_clean,
+                "search_query": search_query,
                 "status": "pending",
                 "error_category": "none",
                 "response_bytes": 0,
@@ -511,11 +544,12 @@ def render_markdown(events: list[dict[str, Any]], scanned_files: int, matched_se
     lines += ["", "## 四、外部资源交互脱敏明细（供人工核验无敏感信息）", ""]
     if ext_evs:
         lines += [
-            "| 会话 | 工具 | 载体分类 | 脱敏目标 | 状态 | 失败类型 | 返回字节 | 连续重试 |",
+            "| 会话 | 工具 | 载体分类 | 脱敏目标 / 搜索词 | 状态 | 失败类型 | 返回字节 | 连续重试 |",
             "| :--- | :--- | :--- | :--- | :---: | :--- | :---: | :---: |",
         ]
         for e in ext_evs[:60]:
-            tgt = e["target_url_redacted"] or e["target_domain"] or "—"
+            tgt = e["target_url_redacted"] or e["target_domain"] or (f"search: {e['search_query']}" if e.get("search_query") else "—")
+            tgt = tgt.replace("|", "\\|")
             lines.append(
                 f"| `{e['session_hash']}` | `{e['tool_name']}` | {e['resource_category']} | `{tgt}` | {e['status']} | `{e['error_category']}` | {e['response_bytes']} | {e['retry_seq']} |"
             )

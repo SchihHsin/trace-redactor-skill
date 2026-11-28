@@ -10,6 +10,7 @@
   - `tool_name`（如 `WebFetch`、`WebSearch`、`Bash`）
   - `resource_category`（官网 / GitHub & GitCode / 其他知识来源 / 本地环境）
   - `target_domain` 与去除了查询参数的脱敏路径（加 `--domain-only` 可仅保留域名）
+  - `search_query`（`WebSearch` 的技术搜索关键词，已自动抹除本地路径、IP、邮箱与长密钥）
   - `status` / `error_category` / `response_bytes` / `retry_seq`
 - **绝不输出**：你的代码正文、Prompt 原文、AI 回复内容、本地用户名/目录路径、API Key 或 URL 查询参数。
 
