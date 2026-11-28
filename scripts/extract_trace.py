@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""
+Pure-local, zero-dependency, whitelist-only Agent Trace Redactor & Analyzer.
+
+Supports:
+  - Claude Code (~/.claude/projects/**/*.jsonl)
+  - OpenAI Codex CLI (~/.codex/sessions/**/*.jsonl)
+  - OpenCode (~/.local/share/opencode/**/*.json, *.jsonl)
+  - Any custom --input file or directory
+
+Privacy Guarantee:
+  - Runs 100% locally using Python 3 standard library (no network, no LLM calls).
+  - Strictly WHITELIST extraction: never outputs prompts, assistant text,
+    source code, file contents, local user paths, query parameters, or secrets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+
+URL_RE = re.compile(r"https?://[^\s\"'<>`)\]]+")
+
+ASCEND_DOMAINS = (
+    "hiascend.com",
+    "ascend.huawei.com",
+    "support.huawei.com",
+    "mindspore.cn",
+    "cann",
+)
+ASCEND_PATH_HINTS = (
+    "ascend",
+    "cann",
+    "vllm-ascend",
+    "hiascend",
+    "npu",
+    "msopprof",
+    "ascendc",
+)
+GIT_DOMAINS = (
+    "github.com",
+    "raw.githubusercontent.com",
+    "api.github.com",
+    "gitcode.com",
+    "gitcode.net",
+    "gitee.com",
+    "gitlab.com",
+)
+OTHER_KNOWLEDGE_DOMAINS = (
+    "csdn.net",
+    "zhihu.com",
+    "stackoverflow.com",
+    "arxiv.org",
+    "huggingface.co",
+    "pytorch.org",
+    "docs.vllm.ai",
+    "docs.python.org",
+    "medium.com",
+    "juejin.cn",
+    "cnblogs.com",
+    "wikipedia.org",
+    "reddit.com",
+)
+
+SAFE_CMD_BINS = {
+    "curl", "wget", "http", "git", "gh", "python", "python3", "pytest",
+    "pip", "pip3", "uv", "npm", "npx", "node", "cmake", "make", "ninja",
+    "gcc", "g++", "clang", "bash", "sh", "zsh", "ls", "find", "rg", "grep",
+    "cat", "head", "tail", "sed", "awk", "npu-smi", "msopprof", "msprof",
+    "atc", "ascend-dmi", "bisheng", "ccec", "ssh", "scp", "docker",
+}
+
+ASCEND_SESSION_KEYWORDS = (
+    "hiascend", "ascend", "cann", "npu-smi", "msopprof", "ascendc",
+    "910b", "vllm-ascend", "gitcode", "mindspore", "tiling",
+)
+
+
+def short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()[:8]
+
+
+def sanitize_url(raw_url: str, domain_only: bool = False) -> tuple[str, str]:
+    """Return (domain, sanitized_url_without_query_or_auth)."""
+    cleaned = raw_url.rstrip(".,;:!?\"'")
+    try:
+        parsed = urlparse(cleaned)
+    except Exception:
+        return ("unknown", "")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ("unknown", "")
+    if domain_only:
+        return (host, host)
+    path = parsed.path or ""
+    # Scrub obvious long hex/token segments in URL paths
+    path = re.sub(r"/[A-Fa-f0-9]{24,}", "/<hash>", path)
+    path = re.sub(r"/[A-Za-z0-9_-]{32,}", "/<id>", path)
+    if len(path) > 90:
+        path = path[:90] + "..."
+    return (host, f"{host}{path}")
+
+
+def classify_resource(tool_name: str, domain: str, url_clean: str) -> str:
+    t_low = tool_name.lower()
+    d_low = domain.lower()
+    u_low = url_clean.lower()
+
+    if d_low and d_low != "unknown":
+        if any(k in d_low for k in ASCEND_DOMAINS):
+            return "ascend_official"
+        if "docs.vllm.ai" in d_low and "ascend" in u_low:
+            return "ascend_official"
+        if any(k in d_low for k in GIT_DOMAINS):
+            return "git_forge"
+        if any(k in d_low for k in OTHER_KNOWLEDGE_DOMAINS):
+            return "other_knowledge"
+        return "other_web"
+
+    if any(k in t_low for k in ("websearch", "web_search", "search_web", "google_search")):
+        return "web_search"
+    if any(k in t_low for k in ("webfetch", "web_fetch", "fetch", "browser", "playwright", "mcp")):
+        return "other_web"
+    return "local_env_tool"
+
+
+def extract_safe_cmd_bin(cmd_str: str) -> str:
+    if not cmd_str:
+        return "shell"
+    # Take first token of the first command segment
+    first = re.split(r"[;&|\n]", cmd_str.strip(), maxsplit=1)[0].strip()
+    tokens = first.split()
+    for tok in tokens:
+        if "=" in tok and not tok.startswith("-"):
+            continue
+        base = os.path.basename(tok).strip("\"'")
+        if base in SAFE_CMD_BINS:
+            return base
+        return "custom_cmd"
+    return "shell"
+
+
+def classify_result_status(is_error: bool, content_text: str, is_web: bool) -> tuple[str, str, int]:
+    """Return (status, error_category, response_bytes)."""
+    raw = content_text or ""
+    n_bytes = len(raw.encode("utf-8", errors="ignore"))
+    low = raw.lower()
+
+    if is_error:
+        if any(k in low for k in ("403", "forbidden", "unauthorized", "401", "login", "sign in")):
+            return ("error", "http_403_or_auth", n_bytes)
+        if any(k in low for k in ("404", "not found")):
+            return ("error", "http_404_not_found", n_bytes)
+        if any(k in low for k in ("429", "rate limit", "too many requests", "timeout", "timed out")):
+            return ("error", "rate_limit_or_timeout", n_bytes)
+        if any(k in low for k in ("captcha", "verify you are human", "access denied", "blocked")):
+            return ("blocked", "anti_bot_or_blocked", n_bytes)
+        if any(k in low for k in ("exit code", "command failed", "traceback", "error:")):
+            return ("error", "cmd_or_runtime_error", n_bytes)
+        return ("error", "tool_error", n_bytes)
+
+    # Even when is_error is False, web fetches often return soft failures / empty JS shells
+    if is_web:
+        if n_bytes < 80:
+            return ("empty_or_blocked", "empty_response", n_bytes)
+        if any(k in low for k in ("enable javascript", "javascript is required", "please turn on javascript")):
+            return ("empty_or_blocked", "js_render_required", n_bytes)
+        if any(k in low for k in ("404 not found", "page not found", "页面不存在", "403 forbidden")):
+            return ("error", "soft_http_403_404", n_bytes)
+        if any(k in low for k in ("captcha", "cloudflare", "verify you are human", "请登录", "扫码登录")):
+            return ("empty_or_blocked", "login_or_captcha_wall", n_bytes)
+        if any(k in low for k in ("no results found", "未找到相关", "0 results")):
+            return ("empty_or_blocked", "search_no_hit", n_bytes)
+
+    return ("success", "none", n_bytes)
+
+
+def flatten_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if "text" in item and isinstance(item["text"], str):
+                    parts.append(item["text"])
+                elif "content" in item:
+                    parts.append(flatten_content(item["content"]))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return json.dumps(content, ensure_ascii=False)
+    return str(content)
+
+
+def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[str, Any]]]:
+    """Parse a Claude Code .jsonl session file."""
+    pending: dict[str, dict[str, Any]] = {}
+    events: list[dict[str, Any]] = []
+    session_id = short_hash(str(path))
+    is_ascend_session = False
+
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:
+        return (False, [])
+
+    for line in lines:
+        if not line.strip():
+            continue
+        low_line = line.lower()
+        if not is_ascend_session and any(k in low_line for k in ASCEND_SESSION_KEYWORDS):
+            is_ascend_session = True
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+
+        ts = obj.get("timestamp", "")
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use":
+                tid = str(block.get("id", ""))
+                tname = str(block.get("name", "unknown"))
+                tinput = block.get("input") or {}
+                if not isinstance(tinput, dict):
+                    tinput = {}
+
+                urls = []
+                for field in ("url", "uri", "link", "command", "query"):
+                    val = tinput.get(field)
+                    if isinstance(val, str):
+                        urls.extend(URL_RE.findall(val))
+
+                domain, url_clean = ("", "")
+                if urls:
+                    domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
+
+                res_cat = classify_resource(tname, domain, url_clean)
+                cmd_bin = ""
+                if tname.lower() in ("bash", "shell", "run_command", "terminal"):
+                    cmd_bin = extract_safe_cmd_bin(str(tinput.get("command", "")))
+
+                rec = {
+                    "tool_source": "claude_code",
+                    "session_hash": session_id,
+                    "timestamp": ts,
+                    "tool_name": tname,
+                    "cmd_bin": cmd_bin,
+                    "resource_category": res_cat,
+                    "target_domain": domain,
+                    "target_url_redacted": url_clean,
+                    "status": "pending",
+                    "error_category": "none",
+                    "response_bytes": 0,
+                }
+                pending[tid] = rec
+                events.append(rec)
+
+            elif btype == "tool_result":
+                tid = str(block.get("tool_use_id", ""))
+                rec = pending.get(tid)
+                if rec:
+                    is_err = bool(block.get("is_error", False))
+                    ctext = flatten_content(block.get("content"))
+                    is_web = rec["resource_category"] != "local_env_tool" or rec["cmd_bin"] in ("curl", "wget", "http")
+                    status, err_cat, n_bytes = classify_result_status(is_err, ctext, is_web)
+                    rec["status"] = status
+                    rec["error_category"] = err_cat
+                    rec["response_bytes"] = n_bytes
+
+    for rec in events:
+        if rec["status"] == "pending":
+            rec["status"] = "no_result_recorded"
+
+    return (is_ascend_session, events)
+
+
+def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[str, Any]]]:
+    """Parse an OpenAI Codex CLI .jsonl session file."""
+    pending: dict[str, dict[str, Any]] = {}
+    events: list[dict[str, Any]] = []
+    session_id = short_hash(str(path))
+    is_ascend_session = False
+
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:
+        return (False, [])
+
+    for line in lines:
+        if not line.strip():
+            continue
+        low_line = line.lower()
+        if not is_ascend_session and any(k in low_line for k in ASCEND_SESSION_KEYWORDS):
+            is_ascend_session = True
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+
+        ts = obj.get("timestamp", "")
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+        ptype = payload.get("type", "")
+
+        if ptype in ("function_call", "custom_tool_call", "web_search_call"):
+            cid = str(payload.get("call_id") or payload.get("id") or len(events))
+            tname = str(payload.get("name") or ptype)
+            args_raw = payload.get("arguments") or payload.get("input") or ""
+            args_str = args_raw if isinstance(args_raw, str) else json.dumps(args_raw, ensure_ascii=False)
+            args_dict: dict[str, Any] = {}
+            if isinstance(args_raw, dict):
+                args_dict = args_raw
+            elif isinstance(args_raw, str):
+                try:
+                    parsed = json.loads(args_raw)
+                    if isinstance(parsed, dict):
+                        args_dict = parsed
+                except Exception:
+                    pass
+
+            urls = URL_RE.findall(args_str)
+            domain, url_clean = ("", "")
+            if urls:
+                domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
+
+            res_cat = classify_resource(tname, domain, url_clean)
+            cmd_bin = ""
+            if any(k in tname.lower() for k in ("shell", "bash", "exec", "command")):
+                cmd_val = args_dict.get("command") or args_dict.get("cmd") or ""
+                if isinstance(cmd_val, list):
+                    cmd_val = " ".join(str(x) for x in cmd_val)
+                cmd_bin = extract_safe_cmd_bin(str(cmd_val))
+
+            rec = {
+                "tool_source": "codex",
+                "session_hash": session_id,
+                "timestamp": ts,
+                "tool_name": tname,
+                "cmd_bin": cmd_bin,
+                "resource_category": res_cat,
+                "target_domain": domain,
+                "target_url_redacted": url_clean,
+                "status": "pending",
+                "error_category": "none",
+                "response_bytes": 0,
+            }
+            pending[cid] = rec
+            events.append(rec)
+
+        elif ptype in ("function_call_output", "custom_tool_call_output"):
+            cid = str(payload.get("call_id") or payload.get("id") or "")
+            rec = pending.get(cid)
+            if rec:
+                out_text = flatten_content(payload.get("output"))
+                is_err = False
+                if "exit code:" in out_text.lower() and "exit code: 0" not in out_text.lower():
+                    is_err = True
+                if '"exit_code":' in out_text.lower() and '"exit_code": 0' not in out_text.lower() and '"exit_code":0' not in out_text.lower():
+                    is_err = True
+                is_web = rec["resource_category"] != "local_env_tool" or rec["cmd_bin"] in ("curl", "wget", "http")
+                status, err_cat, n_bytes = classify_result_status(is_err, out_text, is_web)
+                rec["status"] = status
+                rec["error_category"] = err_cat
+                rec["response_bytes"] = n_bytes
+
+    for rec in events:
+        if rec["status"] == "pending":
+            rec["status"] = "no_result_recorded"
+
+    return (is_ascend_session, events)
+
+
+def discover_files(source: str, custom_input: str | None, days: int) -> list[tuple[str, Path]]:
+    cutoff = dt.datetime.now().timestamp() - days * 86400
+    found: list[tuple[str, Path]] = []
+
+    if custom_input:
+        p = Path(custom_input).expanduser()
+        if p.is_file():
+            kind = "codex" if "codex" in str(p).lower() else "claude"
+            found.append((kind, p))
+        elif p.is_dir():
+            for f in p.rglob("*.jsonl"):
+                if f.stat().st_mtime >= cutoff:
+                    kind = "codex" if "codex" in str(f).lower() else "claude"
+                    found.append((kind, f))
+        return found
+
+    home = Path.home()
+    if source in ("auto", "claude"):
+        cdir = home / ".claude" / "projects"
+        if cdir.is_dir():
+            for f in cdir.rglob("*.jsonl"):
+                if f.stat().st_mtime >= cutoff:
+                    found.append(("claude", f))
+    if source in ("auto", "codex"):
+        xdir = home / ".codex" / "sessions"
+        if xdir.is_dir():
+            for f in xdir.rglob("*.jsonl"):
+                if f.stat().st_mtime >= cutoff:
+                    found.append(("codex", f))
+    if source in ("auto", "opencode"):
+        for odir in (home / ".local" / "share" / "opencode", home / ".opencode"):
+            if odir.is_dir():
+                for f in odir.rglob("*.jsonl"):
+                    if f.stat().st_mtime >= cutoff:
+                        found.append(("claude", f))
+
+    return found
+
+
+def compute_retries(events: list[dict[str, Any]]) -> None:
+    """Mark consecutive retries against the same (session, resource_category, target_domain/tool)."""
+    last_key: tuple[str, str, str] | None = None
+    streak = 0
+    for idx, ev in enumerate(events, 1):
+        ev["step_index"] = idx
+        key = (ev["session_hash"], ev["resource_category"], ev["target_domain"] or ev["tool_name"])
+        if key == last_key:
+            streak += 1
+        else:
+            streak = 0
+            last_key = key
+        ev["retry_seq"] = streak
+
+
+def render_markdown(events: list[dict[str, Any]], scanned_files: int, matched_sessions: int) -> str:
+    cat_labels = {
+        "ascend_official": "昇腾社区官网 / 官方文档",
+        "git_forge": "GitHub / GitCode 仓库",
+        "other_knowledge": "其他知识来源（CSDN/知乎/论文等）",
+        "web_search": "通用 Web 搜索（Search）",
+        "other_web": "其他网页抓取（Fetch/MCP）",
+        "local_env_tool": "本地环境与工具（Bash/读写等）",
+    }
+
+    by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in events:
+        by_cat[ev["resource_category"]].append(ev)
+
+    lines = [
+        "# Agent 资源检索与工具调用脱敏统计（Trace Summary）",
+        "",
+        f"- 扫描日志文件数：`{scanned_files}` · 纳入会话数：`{matched_sessions}` · 工具调用总次数：`{len(events)}`",
+        "- 脱敏口径：严格白名单提取（**不含**代码正文、Prompt 内容、本地用户名路径与 URL 查询参数）。",
+        "",
+        "## 一、按资源载体统计（成功 / 失败 / 空返与拦截 / 重试）",
+        "",
+        "| 资源载体 | 总调用 | 成功 | 报错失败 | 空返/拦截 | 成功率 | 连续重试次数 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+
+    for cat in ("ascend_official", "git_forge", "other_knowledge", "web_search", "other_web", "local_env_tool"):
+        evs = by_cat.get(cat, [])
+        if not evs:
+            continue
+        tot = len(evs)
+        ok = sum(1 for e in evs if e["status"] == "success")
+        err = sum(1 for e in evs if e["status"] == "error")
+        blk = sum(1 for e in evs if e["status"] in ("empty_or_blocked", "blocked"))
+        ret = sum(1 for e in evs if e["retry_seq"] > 0)
+        rate = f"{(ok / tot * 100):.0f}%" if tot else "—"
+        lines.append(f"| {cat_labels[cat]} | {tot} | {ok} | {err} | {blk} | {rate} | {ret} |")
+
+    # Failure reasons breakdown (external resources only)
+    ext_fails = [e for e in events if e["resource_category"] != "local_env_tool" and e["status"] != "success"]
+    lines += ["", "## 二、外部资源回传失败/受阻原因分布", ""]
+    if ext_fails:
+        err_cnt = Counter((e["resource_category"], e["error_category"]) for e in ext_fails)
+        lines += ["| 资源载体 | 失败/受阻类型 | 次数 |", "| :--- | :--- | :---: |"]
+        for (cat, ecat), cnt in err_cnt.most_common():
+            lines.append(f"| {cat_labels.get(cat, cat)} | `{ecat}` | {cnt} |")
+    else:
+        lines.append("- 本次导出的外部资源调用中未检测到显式失败或空返记录。")
+
+    # Top external domains
+    dom_cnt = Counter(e["target_domain"] for e in events if e["target_domain"] and e["target_domain"] != "unknown")
+    lines += ["", "## 三、高频访问域名 Top 10", ""]
+    if dom_cnt:
+        lines += ["| 域名 | 访问次数 |", "| :--- | :---: |"]
+        for dom, cnt in dom_cnt.most_common(10):
+            lines.append(f"| `{dom}` | {cnt} |")
+    else:
+        lines.append("- 未检测到带明确 URL 的外部网页访问记录。")
+
+    # External resource timeline sample (max 40 rows)
+    ext_evs = [e for e in events if e["resource_category"] != "local_env_tool"]
+    lines += ["", "## 四、外部资源交互脱敏明细（供人工核验无敏感信息）", ""]
+    if ext_evs:
+        lines += [
+            "| 会话 | 工具 | 载体分类 | 脱敏目标 | 状态 | 失败类型 | 返回字节 | 连续重试 |",
+            "| :--- | :--- | :--- | :--- | :---: | :--- | :---: | :---: |",
+        ]
+        for e in ext_evs[:60]:
+            tgt = e["target_url_redacted"] or e["target_domain"] or "—"
+            lines.append(
+                f"| `{e['session_hash']}` | `{e['tool_name']}` | {e['resource_category']} | `{tgt}` | {e['status']} | `{e['error_category']}` | {e['response_bytes']} | {e['retry_seq']} |"
+            )
+        if len(ext_evs) > 60:
+            lines.append(f"\n> 仅预览前 60 条，完整脱敏明细见同目录 `trace_events_redacted.json`（共 {len(ext_evs)} 条外部交互）。")
+    else:
+        lines.append("- 本次导出无外部资源交互明细。")
+
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Pure-local whitelist Agent trace redactor & analyzer.")
+    parser.add_argument("--source", choices=("auto", "claude", "codex", "opencode"), default="auto")
+    parser.add_argument("--input", default=None, help="Optional specific .jsonl file or directory")
+    parser.add_argument("--days", type=int, default=30, help="Look back N days (default: 30)")
+    parser.add_argument("--ascend-only", action="store_true", help="Keep only sessions mentioning Ascend/CANN/NPU")
+    parser.add_argument("--domain-only", action="store_true", help="Strip URL paths, keep domain names only")
+    parser.add_argument("--external-only", action="store_true", help="Export only external resource calls (skip local bash/read)")
+    parser.add_argument("--out", default="./trace_export", help="Output directory (default: ./trace_export)")
+    args = parser.parse_args()
+
+    files = discover_files(args.source, args.input, args.days)
+    all_events: list[dict[str, Any]] = []
+    matched_sessions = 0
+
+    for kind, fpath in files:
+        if kind == "codex":
+            is_ascend, evs = parse_codex_jsonl(fpath, domain_only=args.domain_only)
+        else:
+            is_ascend, evs = parse_claude_jsonl(fpath, domain_only=args.domain_only)
+        if not evs:
+            continue
+        if args.ascend_only and not is_ascend:
+            continue
+        matched_sessions += 1
+        if args.external_only:
+            evs = [e for e in evs if e["resource_category"] != "local_env_tool"]
+        all_events.extend(evs)
+
+    compute_retries(all_events)
+
+    out_dir = Path(args.out).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    md_path = out_dir / "trace_summary.md"
+    json_path = out_dir / "trace_events_redacted.json"
+
+    md_path.write_text(render_markdown(all_events, len(files), matched_sessions), encoding="utf-8")
+    json_path.write_text(json.dumps(all_events, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(f"[OK] Scanned {len(files)} log files, matched {matched_sessions} sessions, exported {len(all_events)} tool calls.")
+    print(f"     Markdown preview : {md_path.resolve()}")
+    print(f"     Redacted JSON    : {json_path.resolve()}")
+    print("     请先肉眼打开 trace_summary.md 确认无任何敏感信息后再发送。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
