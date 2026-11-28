@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 
 
 URL_RE = re.compile(r"https?://[^\s\"'<>`)\]]+")
+HTTP_CODE_RE = re.compile(r"\b(?:http[/\s]*|status[:\s]*|code[:\s]*)?(401|403|404|408|429|500|502|503|504)\b", re.IGNORECASE)
 
 ASCEND_DOMAINS = (
     "hiascend.com",
@@ -165,39 +166,70 @@ def extract_safe_cmd_bin(cmd_str: str) -> str:
     return "shell"
 
 
-def classify_result_status(is_error: bool, content_text: str, is_web: bool) -> tuple[str, str, int]:
-    """Return (status, error_category, response_bytes)."""
+def parse_iso_ms(ts: str) -> int | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        t = ts.strip()
+        if t.endswith("Z"):
+            t = t[:-1] + "+00:00"
+        return int(dt.datetime.fromisoformat(t).timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def extract_http_status(text: str) -> str:
+    if not text:
+        return ""
+    m = HTTP_CODE_RE.search(text[:1200])
+    return m.group(1) if m else ""
+
+
+def classify_interaction_channel(tool_name: str, cmd_bin: str, res_cat: str) -> str:
+    """Distinguish 'AI -> Resource' vs 'Env/CLI Tool -> Resource' vs 'AI -> Local Env'."""
+    if res_cat == "local_env_tool":
+        return "agent_to_local_env"
+    if cmd_bin or tool_name.lower() in ("bash", "shell", "exec_command", "shell_command", "run_command", "terminal"):
+        return "env_tool_to_resource"
+    return "agent_to_resource"
+
+
+def classify_result_status(is_error: bool, content_text: str, is_web: bool) -> tuple[str, str, int, str]:
+    """Return (status, error_category, response_bytes, http_status)."""
     raw = content_text or ""
     n_bytes = len(raw.encode("utf-8", errors="ignore"))
     low = raw.lower()
+    http_code = extract_http_status(raw) if is_web else ""
 
     if is_error:
-        if any(k in low for k in ("403", "forbidden", "unauthorized", "401", "login", "sign in")):
-            return ("error", "http_403_or_auth", n_bytes)
-        if any(k in low for k in ("404", "not found")):
-            return ("error", "http_404_not_found", n_bytes)
-        if any(k in low for k in ("429", "rate limit", "too many requests", "timeout", "timed out")):
-            return ("error", "rate_limit_or_timeout", n_bytes)
+        if http_code in ("401", "403") or any(k in low for k in ("403", "forbidden", "unauthorized", "401", "login", "sign in")):
+            return ("error", "http_403_or_auth", n_bytes, http_code)
+        if http_code == "404" or any(k in low for k in ("404", "not found")):
+            return ("error", "http_404_not_found", n_bytes, http_code)
+        if http_code in ("408", "429") or any(k in low for k in ("429", "rate limit", "too many requests", "timeout", "timed out")):
+            return ("error", "rate_limit_or_timeout", n_bytes, http_code)
+        if http_code in ("500", "502", "503", "504"):
+            return ("error", "http_5xx_server_error", n_bytes, http_code)
         if any(k in low for k in ("captcha", "verify you are human", "access denied", "blocked")):
-            return ("blocked", "anti_bot_or_blocked", n_bytes)
+            return ("blocked", "anti_bot_or_blocked", n_bytes, http_code)
         if any(k in low for k in ("exit code", "command failed", "traceback", "error:")):
-            return ("error", "cmd_or_runtime_error", n_bytes)
-        return ("error", "tool_error", n_bytes)
+            return ("error", "cmd_or_runtime_error", n_bytes, http_code)
+        return ("error", "tool_error", n_bytes, http_code)
 
     # Even when is_error is False, web fetches often return soft failures / empty JS shells
     if is_web:
         if n_bytes < 80:
-            return ("empty_or_blocked", "empty_response", n_bytes)
+            return ("empty_or_blocked", "empty_response", n_bytes, http_code)
         if any(k in low for k in ("enable javascript", "javascript is required", "please turn on javascript")):
-            return ("empty_or_blocked", "js_render_required", n_bytes)
-        if any(k in low for k in ("404 not found", "page not found", "页面不存在", "403 forbidden")):
-            return ("error", "soft_http_403_404", n_bytes)
+            return ("empty_or_blocked", "js_render_required", n_bytes, http_code)
+        if http_code in ("403", "404") or any(k in low for k in ("404 not found", "page not found", "页面不存在", "403 forbidden")):
+            return ("error", "soft_http_403_404", n_bytes, http_code)
         if any(k in low for k in ("captcha", "cloudflare", "verify you are human", "请登录", "扫码登录")):
-            return ("empty_or_blocked", "login_or_captcha_wall", n_bytes)
+            return ("empty_or_blocked", "login_or_captcha_wall", n_bytes, http_code)
         if any(k in low for k in ("no results found", "未找到相关", "0 results")):
-            return ("empty_or_blocked", "search_no_hit", n_bytes)
+            return ("empty_or_blocked", "search_no_hit", n_bytes, http_code)
 
-    return ("success", "none", n_bytes)
+    return ("success", "none", n_bytes, http_code)
 
 
 def extract_result_urls(content_text: str, domain_only: bool = False, limit: int = 8) -> tuple[list[str], list[str]]:
@@ -312,6 +344,7 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                     "timestamp": ts,
                     "tool_name": tname,
                     "cmd_bin": cmd_bin,
+                    "interaction_channel": classify_interaction_channel(tname, cmd_bin, res_cat),
                     "resource_category": res_cat,
                     "target_domain": domain,
                     "target_url_redacted": url_clean,
@@ -319,8 +352,10 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                     "result_domains": [],
                     "result_urls": [],
                     "status": "pending",
+                    "http_status": "",
                     "error_category": "none",
                     "response_bytes": 0,
+                    "duration_ms": None,
                 }
                 pending[tid] = rec
                 events.append(rec)
@@ -332,10 +367,14 @@ def parse_claude_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[s
                     is_err = bool(block.get("is_error", False))
                     ctext = flatten_content(block.get("content"))
                     is_web = rec["resource_category"] != "local_env_tool" or rec["cmd_bin"] in ("curl", "wget", "http")
-                    status, err_cat, n_bytes = classify_result_status(is_err, ctext, is_web)
+                    status, err_cat, n_bytes, http_code = classify_result_status(is_err, ctext, is_web)
                     rec["status"] = status
+                    rec["http_status"] = http_code
                     rec["error_category"] = err_cat
                     rec["response_bytes"] = n_bytes
+                    t0, t1 = parse_iso_ms(rec["timestamp"]), parse_iso_ms(ts)
+                    if t0 is not None and t1 is not None and t1 >= t0:
+                        rec["duration_ms"] = t1 - t0
                     if rec["resource_category"] == "web_search" or rec["search_query"]:
                         rdoms, rurls = extract_result_urls(ctext, domain_only=domain_only)
                         rec["result_domains"] = rdoms
@@ -421,6 +460,7 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 "timestamp": ts,
                 "tool_name": tname,
                 "cmd_bin": cmd_bin,
+                "interaction_channel": classify_interaction_channel(tname, cmd_bin, res_cat),
                 "resource_category": res_cat,
                 "target_domain": domain,
                 "target_url_redacted": url_clean,
@@ -428,9 +468,17 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 "result_domains": [],
                 "result_urls": [],
                 "status": "pending",
+                "http_status": "",
                 "error_category": "none",
                 "response_bytes": 0,
+                "duration_ms": None,
             }
+            # Self-contained Codex web_search_call events carry status directly
+            if ptype == "web_search_call" and payload.get("status"):
+                pstat = str(payload.get("status")).lower()
+                rec["status"] = "success" if pstat in ("completed", "done", "ok") else "error"
+                if rec["status"] == "error":
+                    rec["error_category"] = f"codex_{pstat}"
             pending[cid] = rec
             events.append(rec)
 
@@ -445,10 +493,14 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
                 if '"exit_code":' in out_text.lower() and '"exit_code": 0' not in out_text.lower() and '"exit_code":0' not in out_text.lower():
                     is_err = True
                 is_web = rec["resource_category"] != "local_env_tool" or rec["cmd_bin"] in ("curl", "wget", "http")
-                status, err_cat, n_bytes = classify_result_status(is_err, out_text, is_web)
+                status, err_cat, n_bytes, http_code = classify_result_status(is_err, out_text, is_web)
                 rec["status"] = status
+                rec["http_status"] = http_code
                 rec["error_category"] = err_cat
                 rec["response_bytes"] = n_bytes
+                t0, t1 = parse_iso_ms(rec["timestamp"]), parse_iso_ms(ts)
+                if t0 is not None and t1 is not None and t1 >= t0:
+                    rec["duration_ms"] = t1 - t0
                 if rec["resource_category"] == "web_search" or rec["search_query"]:
                     rdoms, rurls = extract_result_urls(out_text, domain_only=domain_only)
                     rec["result_domains"] = rdoms
@@ -461,6 +513,80 @@ def parse_codex_jsonl(path: Path, domain_only: bool) -> tuple[bool, list[dict[st
     return (is_ascend_session, events)
 
 
+def parse_opencode_json(path: Path, domain_only: bool) -> tuple[bool, list[dict[str, Any]]]:
+    """Parse an OpenCode storage/part/*.json tool event file."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+        obj = json.loads(raw)
+    except Exception:
+        return (False, [])
+    if not isinstance(obj, dict) or obj.get("type") != "tool":
+        return (False, [])
+
+    is_ascend = any(k in raw.lower() for k in ASCEND_SESSION_KEYWORDS)
+    session_id = short_hash(str(obj.get("sessionID") or path.parent))
+    tname = str(obj.get("tool") or "unknown")
+    state = obj.get("state") if isinstance(obj.get("state"), dict) else {}
+    tinput = state.get("input") if isinstance(state.get("input"), dict) else {}
+    args_str = json.dumps(tinput, ensure_ascii=False)
+    urls = URL_RE.findall(args_str)
+    domain, url_clean = ("", "")
+    if urls:
+        domain, url_clean = sanitize_url(urls[0], domain_only=domain_only)
+
+    res_cat = classify_resource(tname, domain, url_clean)
+    search_query = ""
+    if res_cat == "web_search" or any(k in tname.lower() for k in ("search", "query")):
+        raw_q = tinput.get("query") or tinput.get("q") or ""
+        if isinstance(raw_q, str):
+            search_query = sanitize_search_query(raw_q)
+
+    cmd_bin = ""
+    if tname.lower() in ("bash", "shell", "terminal", "exec"):
+        cmd_bin = extract_safe_cmd_bin(str(tinput.get("command", "")))
+
+    out_text = flatten_content(state.get("output") or state.get("error") or "")
+    is_err = str(state.get("status", "")).lower() in ("error", "failed")
+    is_web = res_cat != "local_env_tool" or cmd_bin in ("curl", "wget", "http")
+    status, err_cat, n_bytes, http_code = classify_result_status(is_err, out_text, is_web)
+
+    time_obj = state.get("time") if isinstance(state.get("time"), dict) else {}
+    t_start, t_end = time_obj.get("start"), time_obj.get("end")
+    dur_ms = int(t_end - t_start) if isinstance(t_start, (int, float)) and isinstance(t_end, (int, float)) and t_end >= t_start else None
+    ts_str = ""
+    if isinstance(t_start, (int, float)):
+        try:
+            sec = t_start / 1000.0 if t_start > 1e11 else t_start
+            ts_str = dt.datetime.fromtimestamp(sec, tz=dt.timezone.utc).isoformat()
+        except Exception:
+            pass
+
+    rdoms, rurls = ([], [])
+    if res_cat == "web_search" or search_query:
+        rdoms, rurls = extract_result_urls(out_text, domain_only=domain_only)
+
+    rec = {
+        "tool_source": "opencode",
+        "session_hash": session_id,
+        "timestamp": ts_str,
+        "tool_name": tname,
+        "cmd_bin": cmd_bin,
+        "interaction_channel": classify_interaction_channel(tname, cmd_bin, res_cat),
+        "resource_category": res_cat,
+        "target_domain": domain,
+        "target_url_redacted": url_clean,
+        "search_query": search_query,
+        "result_domains": rdoms,
+        "result_urls": rurls,
+        "status": status,
+        "http_status": http_code,
+        "error_category": err_cat,
+        "response_bytes": n_bytes,
+        "duration_ms": dur_ms,
+    }
+    return (is_ascend, [rec])
+
+
 def discover_files(source: str, custom_input: str | None, days: int) -> list[tuple[str, Path]]:
     cutoff = (dt.datetime.now().timestamp() - days * 86400) if days > 0 else 0.0
     found: list[tuple[str, Path]] = []
@@ -468,13 +594,19 @@ def discover_files(source: str, custom_input: str | None, days: int) -> list[tup
     if custom_input:
         p = Path(custom_input).expanduser()
         if p.is_file():
-            kind = "codex" if "codex" in str(p).lower() else "claude"
-            found.append((kind, p))
+            if p.suffix == ".json":
+                found.append(("opencode_json", p))
+            else:
+                kind = "codex" if "codex" in str(p).lower() else "claude"
+                found.append((kind, p))
         elif p.is_dir():
             for f in p.rglob("*.jsonl"):
                 if f.stat().st_mtime >= cutoff:
                     kind = "codex" if "codex" in str(f).lower() else "claude"
                     found.append((kind, f))
+            for f in p.rglob("*.json"):
+                if f.stat().st_mtime >= cutoff:
+                    found.append(("opencode_json", f))
         return found
 
     home = Path.home()
@@ -496,6 +628,9 @@ def discover_files(source: str, custom_input: str | None, days: int) -> list[tup
                 for f in odir.rglob("*.jsonl"):
                     if f.stat().st_mtime >= cutoff:
                         found.append(("claude", f))
+                for f in odir.rglob("*.json"):
+                    if f.stat().st_mtime >= cutoff:
+                        found.append(("opencode_json", f))
 
     return found
 
@@ -539,10 +674,10 @@ def render_markdown(events: list[dict[str, Any]], scanned_files: int, matched_se
         f"- 扫描日志文件数：`{scanned_files}` · 纳入会话数：`{matched_sessions}` · 工具调用总次数：`{len(events)}`",
         "- 脱敏口径：严格白名单提取（**不含**代码正文、Prompt 内容、本地用户名路径与 URL 查询参数）。",
         "",
-        "## 一、按资源载体统计（成功 / 失败 / 空返与拦截 / 重试）",
+        "## 一、按资源载体统计（成功 / 失败 / 空返与拦截 / 耗时 / 重试）",
         "",
-        "| 资源载体 | 总调用 | 成功 | 报错失败 | 空返/拦截 | 成功率 | 连续重试次数 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| 资源载体 | 总调用 | 成功 | 报错失败 | 空返/拦截 | 成功率 | 平均耗时 | 连续重试 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     for cat in ("ascend_official", "git_forge", "other_knowledge", "web_search", "other_web", "local_env_tool"):
@@ -554,8 +689,22 @@ def render_markdown(events: list[dict[str, Any]], scanned_files: int, matched_se
         err = sum(1 for e in evs if e["status"] == "error")
         blk = sum(1 for e in evs if e["status"] in ("empty_or_blocked", "blocked"))
         ret = sum(1 for e in evs if e["retry_seq"] > 0)
+        durs = [e["duration_ms"] for e in evs if isinstance(e.get("duration_ms"), (int, float))]
+        avg_dur = f"{(sum(durs) / len(durs) / 1000):.1f}s" if durs else "—"
         rate = f"{(ok / tot * 100):.0f}%" if tot else "—"
-        lines.append(f"| {cat_labels[cat]} | {tot} | {ok} | {err} | {blk} | {rate} | {ret} |")
+        lines.append(f"| {cat_labels[cat]} | {tot} | {ok} | {err} | {blk} | {rate} | {avg_dur} | {ret} |")
+
+    # Interaction channel breakdown (AI -> Resource vs Env/CLI -> Resource)
+    ch_labels = {
+        "agent_to_resource": "AI 助手直连资源载体（WebFetch / WebSearch / MCP）",
+        "env_tool_to_resource": "环境与工具访问资源载体（Bash: curl / git / pip 等）",
+        "agent_to_local_env": "AI 助手操作本地环境（编译 / 跑测 / 读写）",
+    }
+    by_ch = Counter(e.get("interaction_channel", "agent_to_local_env") for e in events)
+    lines += ["", "### 交互通道分布（谁在自动访问资源）", ""]
+    for ck in ("agent_to_resource", "env_tool_to_resource", "agent_to_local_env"):
+        if by_ch.get(ck, 0):
+            lines.append(f"- **{ch_labels[ck]}**：`{by_ch[ck]}` 次")
 
     # Failure reasons breakdown (external resources only)
     ext_fails = [e for e in events if e["resource_category"] != "local_env_tool" and e["status"] != "success"]
@@ -614,8 +763,8 @@ def render_markdown(events: list[dict[str, Any]], scanned_files: int, matched_se
     lines += ["", "## 五、外部资源交互脱敏明细（按会话与步序还原，供人工核验）", ""]
     if ext_evs:
         lines += [
-            "| 会话 / 步序 | 工具 | 载体分类 | 脱敏目标 / 搜索词（含搜索命中域名） | 状态 | 失败类型 | 返回字节 | 连续重试 |",
-            "| :--- | :--- | :--- | :--- | :---: | :--- | :---: | :---: |",
+            "| 会话 / 步序 | 通道 · 工具 | 载体分类 | 脱敏目标 / 搜索词（含搜索命中域名） | 状态 | 失败 / HTTP | 耗时 | 字节 | 连试 |",
+            "| :--- | :--- | :--- | :--- | :---: | :--- | :---: | :---: | :---: |",
         ]
         for e in ext_evs[:60]:
             if e["target_url_redacted"] or e["target_domain"]:
@@ -627,8 +776,13 @@ def render_markdown(events: list[dict[str, Any]], scanned_files: int, matched_se
             else:
                 tgt = "—"
             tgt = tgt.replace("|", "\\|")
+            ch_short = "ENV" if e.get("interaction_channel") == "env_tool_to_resource" else "AI"
+            err_disp = e["error_category"]
+            if e.get("http_status"):
+                err_disp = f"{err_disp} ({e['http_status']})"
+            dur_disp = f"{e['duration_ms'] / 1000:.1f}s" if isinstance(e.get("duration_ms"), (int, float)) else "—"
             lines.append(
-                f"| `{e['session_hash']} #{e.get('session_step', e['step_index'])}` | `{e['tool_name']}` | {e['resource_category']} | `{tgt}` | {e['status']} | `{e['error_category']}` | {e['response_bytes']} | {e['retry_seq']} |"
+                f"| `{e['session_hash']} #{e.get('session_step', e['step_index'])}` | `{ch_short}·{e['tool_name']}` | {e['resource_category']} | `{tgt}` | {e['status']} | `{err_disp}` | {dur_disp} | {e['response_bytes']} | {e['retry_seq']} |"
             )
         if len(ext_evs) > 60:
             lines.append(f"\n> 仅预览前 60 条，完整脱敏明细见同目录 `trace_events_redacted.json`（共 {len(ext_evs)} 条外部交互）。")
@@ -656,6 +810,8 @@ def main() -> int:
     for kind, fpath in files:
         if kind == "codex":
             is_ascend, evs = parse_codex_jsonl(fpath, domain_only=args.domain_only)
+        elif kind == "opencode_json":
+            is_ascend, evs = parse_opencode_json(fpath, domain_only=args.domain_only)
         else:
             is_ascend, evs = parse_claude_jsonl(fpath, domain_only=args.domain_only)
         if not evs:
